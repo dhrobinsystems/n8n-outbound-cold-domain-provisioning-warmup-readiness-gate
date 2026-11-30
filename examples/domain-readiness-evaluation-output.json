@@ -1,0 +1,9 @@
+{
+  "properties": {
+    "sending_campaign_unlocked": "true",
+    "sending_readiness_status": "READY_FOR_CAMPAIGN",
+    "sending_readiness_checklist_json": "{\"domain_age_days\":{\"actual\":21,\"required\":14,\"passed\":true},\"mx_record\":{\"passed\":true,\"count\":2},\"spf_record\":{\"passed\":true},\"dkim_record\":{\"selector\":\"s1\",\"passed\":true},\"dmarc_record\":{\"passed\":true},\"tracking_cname\":{\"subdomain\":\"track.zzz_TEST_outreach-sender.example.invalid\",\"passed\":true},\"warmup_days\":{\"actual\":23,\"required\":21,\"passed\":true},\"warmup_volume\":{\"actual\":310,\"required\":250,\"passed\":true}}",
+    "sending_last_audited_at": "2026-11-30T08:00:09.120Z",
+    "sending_gate_last_hash": "4e19c82a7f03b511"
+  }
+}

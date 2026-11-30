@@ -1,0 +1,13 @@
+{
+  "channel": "YOUR_SLACK_CHANNEL_NAME",
+  "text": ":white_check_mark: Sending Domain Unlocked: zzz_TEST_outreach-sender.example.invalid passed DNS, age, and warmup checks",
+  "blocks": [
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": ":white_check_mark: *Sending Domain Ready & Unlocked*\n*Domain:* `zzz_TEST_outreach-sender.example.invalid`\n*Status:* `READY_FOR_CAMPAIGN`\n*Audit Hash:* `4e19c82a7f03b511`"
+      }
+    }
+  ]
+}

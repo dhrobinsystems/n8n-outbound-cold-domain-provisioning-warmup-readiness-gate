@@ -1,0 +1,8 @@
+### Sample Output File Names (`examples/`)
+If splitting the payloads from `examples/sample-output.md` into individual JSON files under `examples/`, use these file names:
+- `examples/domain-readiness-evaluation-output.json`
+- `examples/hubspot-domain-gate-patch-payload.json`
+- `examples/slack-domain-unlock-alert-payload.json`
+- `examples/readiness-audit-summary.json`
+
+<FollowUp label="Want me to generate those four JSON example files under examples/?" query="Create the four JSON example files under examples/: domain-readiness-evaluation-output.json, hubspot-domain-gate-patch-payload.json, slack-domain-unlock-alert-payload.json, and readiness-audit-summary.json."/>

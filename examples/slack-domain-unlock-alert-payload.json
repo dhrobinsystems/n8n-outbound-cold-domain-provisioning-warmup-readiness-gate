@@ -1,0 +1,8 @@
+{
+  "run_completed_at": "2026-11-30T08:00:18.450Z",
+  "dry_run": false,
+  "domains_audited": 12,
+  "ready_count": 4,
+  "blocked_count": 8,
+  "hubspot_records_updated": 6
+}
