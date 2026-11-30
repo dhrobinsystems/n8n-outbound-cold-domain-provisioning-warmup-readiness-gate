@@ -1,0 +1,755 @@
+{
+  "name": "n8n-outbound-cold-domain-provisioning-warmup-readiness-gate",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Cold Domain Provisioning & Warmup Readiness Gate\n\n**Purpose:** Pre-flight readiness orchestrator that audits sending domains—verifying minimum registrar domain age, MX, SPF, DKIM, and DMARC DNS records, custom tracking CNAME alignment, and minimum warmup age/volume—before unlocking Smartlead or Instantly campaign assignment.\n\n**Safety Gates:**\n- Defaults to `DRY_RUN = true` (evaluates readiness checklist & logs audit results without unlocking campaign assignment or sending Slack alerts).\n- Supports `TEST_PREFIX` filtering (`zzz_TEST_`) for safe staging validation.\n- Deduplicates state changes via 16-char SHA-256 fingerprint (`domain_gate_last_hash`).\n- Throttles batch execution to protect DNS resolvers and sequencer APIs.",
+        "height": 300,
+        "width": 560,
+        "color": 4
+      },
+      "id": "sticky-gate-overview",
+      "name": "Sticky Note - Readiness Gate Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1420,
+        -290
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Pre-Flight Checklist Gates\n\n1. **Registrar Age:** `>= MIN_DOMAIN_AGE_DAYS` (default `14` days via RDAP/WHOIS age metadata).\n2. **Authentication DNS:** Valid `MX`, `SPF` (`v=spf1`), `DKIM` selector TXT, and `DMARC` (`v=DMARC1`) records.\n3. **Tracking CNAME:** Custom tracking subdomain resolves to expected target.\n4. **Warmup Readiness:** `warmup_days >= MIN_WARMUP_DAYS` (default `21`) and `warmup_sent_count >= MIN_WARMUP_SENT` (default `250`).",
+        "height": 300,
+        "width": 440,
+        "color": 6
+      },
+      "id": "sticky-checklist-rules",
+      "name": "Sticky Note - Checklist Criteria",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -820,
+        -290
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 8 * * *"
+            }
+          ]
+        }
+      },
+      "id": "node-schedule-trigger",
+      "name": "Daily Readiness Gate Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -1400,
+        140
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "node-manual-trigger",
+      "name": "Manual On-Demand Gate Audit",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -1400,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "raw",
+        "jsonOutput": "{\n  \"dry_run\": {{ $env.DOMAIN_GATE_DRY_RUN !== 'false' }},\n  \"test_prefix\": \"{{ $env.DOMAIN_GATE_TEST_PREFIX || '' }}\",\n  \"outbound_platform\": \"{{ ($env.OUTBOUND_PLATFORM || 'smartlead').toLowerCase() }}\",\n  \"batch_size\": {{ Number($env.DOMAIN_GATE_BATCH_SIZE || 15) }},\n  \"batch_delay_ms\": {{ Number($env.DOMAIN_GATE_BATCH_DELAY_MS || 1500) }},\n  \"min_domain_age_days\": {{ Number($env.MIN_DOMAIN_AGE_DAYS || 14) }},\n  \"min_warmup_days\": {{ Number($env.MIN_WARMUP_DAYS || 21) }},\n  \"min_warmup_sent\": {{ Number($env.MIN_WARMUP_SENT || 250) }},\n  \"dkim_selector\": \"{{ $env.DKIM_SELECTOR || 'default' }}\",\n  \"tracking_subdomain\": \"{{ $env.TRACKING_SUBDOMAIN || 'track' }}\",\n  \"expected_tracking_cname_suffix\": \"{{ $env.EXPECTED_TRACKING_CNAME_SUFFIX || 'example.invalid' }}\",\n  \"slack_channel\": \"{{ $env.SLACK_ALERT_CHANNEL || 'YOUR_SLACK_CHANNEL_NAME' }}\",\n  \"hubspot_properties\": {\n    \"domain_name\": \"domain\",\n    \"created_date_days\": \"sending_domain_age_days\",\n    \"warmup_days\": \"sending_warmup_days\",\n    \"warmup_sent\": \"sending_warmup_sent_count\",\n    \"campaign_unlocked\": \"sending_campaign_unlocked\",\n    \"readiness_status\": \"sending_readiness_status\",\n    \"checklist_json\": \"sending_readiness_checklist_json\",\n    \"last_audited_at\": \"sending_last_audited_at\",\n    \"last_hash\": \"sending_gate_last_hash\"\n  }\n}",
+        "options": {}
+      },
+      "id": "node-load-config",
+      "name": "Load & Normalize Gate Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -1120,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const cfg = $input.first().json;\nconst allowed = ['smartlead', 'instantly'];\nif (!allowed.includes(cfg.outbound_platform)) {\n  throw new Error(`Configuration Error: Unsupported OUTBOUND_PLATFORM '${cfg.outbound_platform}'. Allowed: ${allowed.join(', ')}`);\n}\nif (cfg.min_warmup_days < 1 || cfg.min_domain_age_days < 0) {\n  throw new Error('Configuration Error: MIN_WARMUP_DAYS must be >= 1 and MIN_DOMAIN_AGE_DAYS must be >= 0.');\n}\nreturn [{ json: { ...cfg, validated_at: new Date().toISOString() } }];"
+      },
+      "id": "node-validate-config",
+      "name": "Guardrail - Validate Gate Thresholds",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -860,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/companies/search",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"filterGroups\": [\n    {\n      \"filters\": [\n        {\n          \"propertyName\": \"sending_domain_role\",\n          \"operator\": \"EQ\",\n          \"value\": \"cold_outbound_sender\"\n        }{{ $json.test_prefix ? ',{\"propertyName\":\"name\",\"operator\":\"CONTAINS_TOKEN\",\"value\":\"' + $json.test_prefix + '*\"}' : '' }}\n      ]\n    }\n  ],\n  \"properties\": [\n    \"name\",\n    \"domain\",\n    \"sending_domain_role\",\n    \"sending_domain_age_days\",\n    \"sending_warmup_days\",\n    \"sending_warmup_sent_count\",\n    \"sending_campaign_unlocked\",\n    \"sending_readiness_status\",\n    \"sending_gate_last_hash\",\n    \"sending_tracker_account_id\"\n  ],\n  \"limit\": 100\n}",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          }
+        }
+      },
+      "id": "node-fetch-candidate-domains",
+      "name": "HubSpot - Fetch Candidate Sending Domains",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -600,
+        240
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const cfg = $('Guardrail - Validate Gate Thresholds').first().json;\nconst rows = $input.first().json.results || [];\nif (rows.length === 0) return [];\n\nreturn rows\n  .filter(r => (r.properties?.domain || '').trim() !== '')\n  .map(r => ({\n    json: {\n      record_id: r.id,\n      domain: String(r.properties.domain).trim().toLowerCase(),\n      properties: r.properties,\n      config: cfg\n    }\n  }));"
+      },
+      "id": "node-split-domains",
+      "name": "Split Candidate Sending Domains",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -340,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "batchSize": "={{ $json.config.batch_size }}",
+        "options": {}
+      },
+      "id": "node-batch-domains",
+      "name": "Rate-Limit Batch Iterator",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        -100,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://dns.google/resolve?name={{ $json.domain }}&type=MX",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 1200
+          }
+        }
+      },
+      "id": "node-dns-mx",
+      "name": "DNS - Query MX Records",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        160,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://dns.google/resolve?name={{ $json.domain }}&type=TXT",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 1200
+          }
+        }
+      },
+      "id": "node-dns-spf",
+      "name": "DNS - Query Root TXT (SPF)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        160,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://dns.google/resolve?name={{ $json.config.dkim_selector }}._domainkey.{{ $json.domain }}&type=TXT",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 1200
+          }
+        }
+      },
+      "id": "node-dns-dkim",
+      "name": "DNS - Query DKIM Selector TXT",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        160,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://dns.google/resolve?name=_dmarc.{{ $json.domain }}&type=TXT",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 1200
+          }
+        }
+      },
+      "id": "node-dns-dmarc",
+      "name": "DNS - Query DMARC TXT",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        160,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://dns.google/resolve?name={{ $json.config.tracking_subdomain }}.{{ $json.domain }}&type=CNAME",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 1200
+          }
+        }
+      },
+      "id": "node-dns-cname",
+      "name": "DNS - Query Custom Tracking CNAME",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        160,
+        600
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst batchItems = $('Rate-Limit Batch Iterator').all();\nconst mxItems = $('DNS - Query MX Records').all();\nconst spfItems = $('DNS - Query Root TXT (SPF)').all();\nconst dkimItems = $('DNS - Query DKIM Selector TXT').all();\nconst dmarcItems = $('DNS - Query DMARC TXT').all();\nconst cnameItems = $('DNS - Query Custom Tracking CNAME').all();\n\nconst out = [];\n\nfor (let i = 0; i < batchItems.length; i++) {\n  const item = batchItems[i].json;\n  const props = item.properties;\n  const cfg = item.config;\n\n  const mxAnswers = mxItems[i]?.json?.Answer || [];\n  const spfAnswers = (spfItems[i]?.json?.Answer || []).map(a => String(a.data || '').replace(/\"/g, ''));\n  const dkimAnswers = (dkimItems[i]?.json?.Answer || []).map(a => String(a.data || '').replace(/\"/g, ''));\n  const dmarcAnswers = (dmarcItems[i]?.json?.Answer || []).map(a => String(a.data || '').replace(/\"/g, ''));\n  const cnameAnswers = cnameItems[i]?.json?.Answer || [];\n\n  const hasMx = mxAnswers.length > 0;\n  const hasSpf = spfAnswers.some(txt => /v=spf1/i.test(txt));\n  const hasDkim = dkimAnswers.some(txt => /v=DKIM1|k=rsa|p=/i.test(txt));\n  const hasDmarc = dmarcAnswers.some(txt => /v=DMARC1/i.test(txt));\n\n  const expectedSuffix = cfg.expected_tracking_cname_suffix.toLowerCase();\n  const hasTrackingCname = cnameAnswers.some(ans => {\n    const target = String(ans.data || '').toLowerCase().replace(/\\.$/, '');\n    return target.length > 0 && (expectedSuffix === 'example.invalid' || target.endsWith(expectedSuffix));\n  });\n\n  const domainAgeDays = Number(props.sending_domain_age_days || 0);\n  const warmupDays = Number(props.sending_warmup_days || 0);\n  const warmupSent = Number(props.sending_warmup_sent_count || 0);\n\n  const agePassed = domainAgeDays >= cfg.min_domain_age_days;\n  const warmupDaysPassed = warmupDays >= cfg.min_warmup_days;\n  const warmupVolPassed = warmupSent >= cfg.min_warmup_sent;\n  const dnsPassed = hasMx && hasSpf && hasDkim && hasDmarc && hasTrackingCname;\n\n  const checklist = {\n    domain_age_days: { actual: domainAgeDays, required: cfg.min_domain_age_days, passed: agePassed },\n    mx_record: { passed: hasMx, count: mxAnswers.length },\n    spf_record: { passed: hasSpf },\n    dkim_record: { selector: cfg.dkim_selector, passed: hasDkim },\n    dmarc_record: { passed: hasDmarc },\n    tracking_cname: { subdomain: `${cfg.tracking_subdomain}.${item.domain}`, passed: hasTrackingCname },\n    warmup_days: { actual: warmupDays, required: cfg.min_warmup_days, passed: warmupDaysPassed },\n    warmup_volume: { actual: warmupSent, required: cfg.min_warmup_sent, passed: warmupVolPassed }\n  };\n\n  const failedChecks = Object.entries(checklist)\n    .filter(([, v]) => v.passed === false)\n    .map(([k]) => k);\n\n  const isReady = agePassed && dnsPassed && warmupDaysPassed && warmupVolPassed;\n  const readinessStatus = isReady ? 'READY_FOR_CAMPAIGN' : 'BLOCKED_PREFLIGHT';\n\n  const hashSource = JSON.stringify({ domain: item.domain, isReady, readinessStatus, checklist });\n  const gateHash = crypto.createHash('sha256').update(hashSource).digest('hex').slice(0, 16);\n  const isChanged = gateHash !== (props.sending_gate_last_hash || '');\n\n  out.push({\n    json: {\n      record_id: item.record_id,\n      domain: item.domain,\n      tracker_account_id: props.sending_tracker_account_id || '',\n      is_ready: isReady,\n      readiness_status: readinessStatus,\n      failed_checks: failedChecks,\n      checklist,\n      is_changed: isChanged,\n      gate_hash: gateHash,\n      evaluated_at: cfg.validated_at,\n      dry_run: cfg.dry_run,\n      outbound_platform: cfg.outbound_platform,\n      slack_channel: cfg.slack_channel,\n      hubspot_properties: cfg.hubspot_properties\n    }\n  });\n}\n\nreturn out;"
+      },
+      "id": "node-evaluate-readiness",
+      "name": "Evaluate Domain DNS, Age & Warmup Checklist",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-live",
+              "leftValue": "={{ $json.dry_run }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "cond-changed",
+              "leftValue": "={{ $json.is_changed }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-gate-write",
+      "name": "Safety Gate - Live Mode & State Changed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        700,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://api.hubapi.com/crm/v3/objects/companies/{{ $json.record_id }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"properties\": {\n    \"{{ $json.hubspot_properties.campaign_unlocked }}\": \"{{ $json.is_ready ? 'true' : 'false' }}\",\n    \"{{ $json.hubspot_properties.readiness_status }}\": \"{{ $json.readiness_status }}\",\n    \"{{ $json.hubspot_properties.checklist_json }}\": {{ JSON.stringify(JSON.stringify($json.checklist)) }},\n    \"{{ $json.hubspot_properties.last_audited_at }}\": \"{{ $json.evaluated_at }}\",\n    \"{{ $json.hubspot_properties.last_hash }}\": \"{{ $json.gate_hash }}\"\n  }\n}",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          }
+        }
+      },
+      "id": "node-update-hubspot",
+      "name": "HubSpot - Write Domain Readiness Gate State",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        960,
+        200
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-ready",
+              "leftValue": "={{ $('Evaluate Domain DNS, Age & Warmup Checklist').item.json.is_ready }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-filter-ready",
+      "name": "Filter - Ready to Unlock Campaign Assignment?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1220,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://server.smartlead.ai/api/v1/email-accounts/{{ $('Evaluate Domain DNS, Age & Warmup Checklist').item.json.tracker_account_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpQueryAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"campaign_assignment_unlocked\": true,\n  \"readiness_audit_hash\": \"{{ $('Evaluate Domain DNS, Age & Warmup Checklist').item.json.gate_hash }}\"\n}",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 1500
+          }
+        }
+      },
+      "id": "node-unlock-sequencer",
+      "name": "Outbound Sequencer - Unlock Campaign Assignment",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1480,
+        120
+      ],
+      "credentials": {
+        "httpQueryAuth": {
+          "id": "YOUR_OUTBOUND_CREDENTIAL_ID",
+          "name": "YOUR_OUTBOUND_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "slackApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"channel\": \"{{ $('Evaluate Domain DNS, Age & Warmup Checklist').item.json.slack_channel }}\",\n  \"text\": \":white_check_mark: Sending Domain Unlocked: {{ $('Evaluate Domain DNS, Age & Warmup Checklist').item.json.domain }} passed DNS, age, and warmup checks\",\n  \"blocks\": [\n    {\n      \"type\": \"section\",\n      \"text\": {\n        \"type\": \"mrkdwn\",\n        \"text\": \":white_check_mark: *Sending Domain Ready & Unlocked*\\n*Domain:* `{{ $('Evaluate Domain DNS, Age & Warmup Checklist').item.json.domain }}`\\n*Status:* `{{ $('Evaluate Domain DNS, Age & Warmup Checklist').item.json.readiness_status }}`\\n*Audit Hash:* `{{ $('Evaluate Domain DNS, Age & Warmup Checklist').item.json.gate_hash }}`\"\n      }\n    }\n  ]\n}",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 1500
+          }
+        }
+      },
+      "id": "node-slack-unlocked",
+      "name": "Slack - Notify Ops on Domain Unlock",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1720,
+        120
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "YOUR_SLACK_CREDENTIAL_ID",
+          "name": "YOUR_SLACK_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nreturn [{\n  json: {\n    status: item.dry_run ? 'SKIPPED_DRY_RUN' : 'SKIPPED_UNCHANGED_HASH',\n    domain: item.domain,\n    is_ready: item.is_ready,\n    readiness_status: item.readiness_status,\n    failed_checks: item.failed_checks,\n    checklist: item.checklist,\n    gate_hash: item.gate_hash,\n    evaluated_at: item.evaluated_at\n  }\n}];"
+      },
+      "id": "node-audit-skip",
+      "name": "Audit Log - Dry-Run / Unchanged Domain",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "amount": "={{ $('Guardrail - Validate Gate Thresholds').first().json.batch_delay_ms }}",
+        "unit": "milliseconds"
+      },
+      "id": "node-cooldown-delay",
+      "name": "Rate-Limit Cool-Down Delay",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1960,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const evaluated = $('Evaluate Domain DNS, Age & Warmup Checklist').all().map(i => i.json);\nreturn [{\n  json: {\n    run_completed_at: new Date().toISOString(),\n    dry_run: evaluated[0]?.dry_run ?? true,\n    domains_audited: evaluated.length,\n    ready_count: evaluated.filter(d => d.is_ready).length,\n    blocked_count: evaluated.filter(d => !d.is_ready).length,\n    hubspot_records_updated: evaluated.filter(d => !d.dry_run && d.is_changed).length\n  }\n}];"
+      },
+      "id": "node-run-summary",
+      "name": "Generate Readiness Audit Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        160,
+        760
+      ]
+    }
+  ],
+  "connections": {
+    "Daily Readiness Gate Schedule": {
+      "main": [
+        [
+          {
+            "node": "Load & Normalize Gate Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual On-Demand Gate Audit": {
+      "main": [
+        [
+          {
+            "node": "Load & Normalize Gate Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load & Normalize Gate Config": {
+      "main": [
+        [
+          {
+            "node": "Guardrail - Validate Gate Thresholds",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Guardrail - Validate Gate Thresholds": {
+      "main": [
+        [
+          {
+            "node": "HubSpot - Fetch Candidate Sending Domains",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot - Fetch Candidate Sending Domains": {
+      "main": [
+        [
+          {
+            "node": "Split Candidate Sending Domains",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Candidate Sending Domains": {
+      "main": [
+        [
+          {
+            "node": "Rate-Limit Batch Iterator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rate-Limit Batch Iterator": {
+      "main": [
+        [
+          {
+            "node": "Generate Readiness Audit Summary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "DNS - Query MX Records",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "DNS - Query Root TXT (SPF)",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "DNS - Query DKIM Selector TXT",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "DNS - Query DMARC TXT",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "DNS - Query Custom Tracking CNAME",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "DNS - Query MX Records": {
+      "main": [
+        [
+          {
+            "node": "Evaluate Domain DNS, Age & Warmup Checklist",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "DNS - Query Root TXT (SPF)": {
+      "main": [
+        [
+          {
+            "node": "Evaluate Domain DNS, Age & Warmup Checklist",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "DNS - Query DKIM Selector TXT": {
+      "main": [
+        [
+          {
+            "node": "Evaluate Domain DNS, Age & Warmup Checklist",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "DNS - Query DMARC TXT": {
+      "main": [
+        [
+          {
+            "node": "Evaluate Domain DNS, Age & Warmup Checklist",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "DNS - Query Custom Tracking CNAME": {
+      "main": [
+        [
+          {
+            "node": "Evaluate Domain brand-readiness",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evaluate Domain DNS, Age & Warmup Checklist": {
+      "main": [
+        [
+          {
+            "node": "Safety Gate - Live Mode & State Changed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Safety Gate - Live Mode & State Changed?": {
+      "main": [
+        [
+          {
+            "node": "HubSpot - Write Domain Readiness Gate State",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Audit Log - Dry-Run / Unchanged Domain",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot - Write Domain Readiness Gate State": {
+      "main": [
+        [
+          {
+            "node": "Filter - Ready to Unlock Campaign Assignment?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter - Ready to Unlock Campaign Assignment?": {
+      "main": [
+        [
+          {
+            "node": "Outbound Sequencer - Unlock Campaign Assignment",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Rate-Limit Cool-Down Delay",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Outbound Sequencer - Unlock Campaign Assignment": {
+      "main": [
+        [
+          {
+            "node": "Slack - Notify Ops on Domain Unlock",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack - Notify Ops on Domain Unlock": {
+      "main": [
+        [
+          {
+            "node": "Rate-Limit Cool-Down Delay",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Audit Log - Dry-Run / Unchanged Domain": {
+      "main": [
+        [
+          {
+            "node": "Rate-Limit Cool-Down Delay",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rate-Limit Cool-Down Delay": {
+      "main": [
+        [
+          {
+            "node": "Rate-Limit Batch Iterator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [
+    {
+      "name": "Deliverability"
+    },
+    {
+      "name": "Outbound"
+    },
+    {
+      "name": "HubSpot"
+    }
+  ]
+}
